@@ -1,0 +1,525 @@
+//! Top-level window: projects sidebar, timer bar, history, status bar.
+
+mod dialogs;
+mod entries;
+mod markdown;
+
+use std::time::Duration;
+
+use chrono::{DateTime, Datelike, Local, NaiveDate, TimeZone, Utc};
+use egui::{Align, Key, Layout, RichText, Ui};
+use egui_commonmark::CommonMarkCache;
+
+use crate::model::{Entry, EntryId, Project, ProjectId, validate_name};
+use crate::store::Store;
+use crate::timefmt::{format_clock, format_duration};
+use dialogs::{Action, Dialog, EntryForm, NotesDialog};
+use entries::RowAction;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Period {
+    Today,
+    Week,
+    Month,
+    All,
+}
+
+impl Period {
+    const ALL: [Period; 4] = [Period::Today, Period::Week, Period::Month, Period::All];
+
+    fn label(self) -> &'static str {
+        match self {
+            Period::Today => "Today",
+            Period::Week => "This week",
+            Period::Month => "This month",
+            Period::All => "All time",
+        }
+    }
+
+    fn since(self, now: DateTime<Local>) -> Option<DateTime<Utc>> {
+        let today = now.date_naive();
+        let first_day = match self {
+            Period::Today => today,
+            Period::Week => {
+                today - chrono::Days::new(u64::from(today.weekday().num_days_from_monday()))
+            }
+            Period::Month => today.with_day(1)?,
+            Period::All => return None,
+        };
+        Some(local_midnight(first_day))
+    }
+}
+
+/// Start of a local day. Some zones skip midnight on DST days; fall back to 01:00.
+fn local_midnight(date: NaiveDate) -> DateTime<Utc> {
+    [0, 1]
+        .into_iter()
+        .find_map(|h| {
+            Local
+                .from_local_datetime(&date.and_hms_opt(h, 0, 0)?)
+                .earliest()
+        })
+        .map_or_else(
+            || date.and_hms_opt(0, 0, 0).unwrap_or_default().and_utc(),
+            |d| d.to_utc(),
+        )
+}
+
+struct Toast {
+    text: String,
+    is_error: bool,
+    /// Set on the first frame the toast is drawn (the only place with the clock).
+    shown_at: Option<f64>,
+}
+
+impl Toast {
+    fn ttl(&self) -> f64 {
+        if self.is_error { 8.0 } else { 2.5 }
+    }
+}
+
+pub struct App {
+    store: Store,
+    projects: Vec<Project>,
+    entries: Vec<Entry>,
+    running: Option<Entry>,
+
+    period: Period,
+    project_filter: Option<ProjectId>,
+    timer_project: Option<ProjectId>,
+    timer_task: String,
+    new_project: String,
+
+    dialog: Option<Dialog>,
+    md_cache: CommonMarkCache,
+    toast: Option<Toast>,
+}
+
+impl App {
+    pub fn new(store: Store) -> Self {
+        let mut app = Self {
+            store,
+            projects: Vec::new(),
+            entries: Vec::new(),
+            running: None,
+            period: Period::Week,
+            project_filter: None,
+            timer_project: None,
+            timer_task: String::new(),
+            new_project: String::new(),
+            dialog: None,
+            md_cache: CommonMarkCache::default(),
+            toast: None,
+        };
+        app.reload();
+        app.timer_project = app.projects.first().map(|p| p.id);
+        app
+    }
+
+    /// Re-reads everything shown. Cheap: one small local SQLite query each.
+    fn reload(&mut self) {
+        let since = self.period.since(Local::now());
+        let result = (|| -> anyhow::Result<_> {
+            Ok((
+                self.store.list_projects()?,
+                self.store.running_entry()?,
+                self.store.list_entries(since)?,
+            ))
+        })();
+        match result {
+            Ok((projects, running, entries)) => {
+                self.projects = projects;
+                self.running = running;
+                self.entries = entries;
+                let exists = |id: Option<ProjectId>| {
+                    id.is_some_and(|id| self.projects.iter().any(|p| p.id == id))
+                };
+                if !exists(self.timer_project) {
+                    self.timer_project = self.projects.first().map(|p| p.id);
+                }
+                if !exists(self.project_filter) {
+                    self.project_filter = None;
+                }
+            }
+            Err(e) => self.error(format!("Couldn't load data: {e:#}")),
+        }
+    }
+
+    fn info(&mut self, text: impl Into<String>) {
+        self.toast = Some(Toast {
+            text: text.into(),
+            is_error: false,
+            shown_at: None,
+        });
+    }
+
+    fn error(&mut self, text: impl Into<String>) {
+        self.toast = Some(Toast {
+            text: text.into(),
+            is_error: true,
+            shown_at: None,
+        });
+    }
+
+    fn find_entry(&self, id: EntryId) -> Option<&Entry> {
+        self.entries.iter().find(|e| e.id == id)
+    }
+
+    // ---- Actions ---------------------------------------------------------
+
+    fn add_project(&mut self) {
+        let name = match validate_name("Project", &self.new_project) {
+            Ok(n) => n,
+            Err(e) => return self.error(e),
+        };
+        match self.store.add_project(&name) {
+            Ok(p) => {
+                self.new_project.clear();
+                self.timer_project = Some(p.id);
+                self.reload();
+                self.info(format!("Added project \"{}\"", p.name));
+            }
+            Err(e) => self.error(format!("{e:#}")),
+        }
+    }
+
+    fn delete_project(&mut self, id: ProjectId) {
+        match self.store.delete_project(id) {
+            Ok(()) => {
+                self.reload();
+                self.info("Project deleted");
+            }
+            Err(e) => self.error(format!("{e:#}")),
+        }
+    }
+
+    fn start_timer(&mut self) {
+        let Some(project_id) = self.timer_project else {
+            return self.error("Pick a project first.");
+        };
+        let task = match validate_name("Task", &self.timer_task) {
+            Ok(t) => t,
+            Err(e) => return self.error(e),
+        };
+        match self.store.start_timer(project_id, &task, Utc::now()) {
+            Ok(_) => {
+                self.timer_task.clear();
+                self.reload();
+            }
+            Err(e) => self.error(format!("{e:#}")),
+        }
+    }
+
+    fn stop_timer(&mut self) {
+        let Some(running) = &self.running else { return };
+        match self.store.stop_timer(running.id, Utc::now()) {
+            Ok(stopped) => {
+                self.dialog = Some(Dialog::Notes(NotesDialog::new(&stopped, Utc::now())));
+                self.reload();
+            }
+            Err(e) => {
+                self.error(format!("{e:#}"));
+                self.reload();
+            }
+        }
+    }
+
+    fn open_editor(&mut self, id: EntryId) {
+        let Some(entry) = self.find_entry(id) else {
+            return;
+        };
+        self.dialog = Some(match entry.ended_at {
+            Some(end) => Dialog::Entry(EntryForm::edit(entry, end)),
+            None => Dialog::Notes(NotesDialog::new(entry, Utc::now())),
+        });
+    }
+
+    fn copy(&mut self, ui: &Ui, markdown: String, what: &str) {
+        ui.ctx().copy_text(markdown);
+        self.info(format!("{what} copied as Markdown"));
+    }
+
+    fn apply_dialog_action(&mut self, ui: &Ui, action: Action) {
+        match action {
+            Action::None => {}
+            Action::Cancel => self.dialog = None,
+            Action::SaveNotes { id, notes, copy } => match self.store.update_notes(id, &notes) {
+                Ok(()) => {
+                    self.dialog = None;
+                    self.reload();
+                    if copy {
+                        match self.store.entry(id) {
+                            Ok(entry) => {
+                                let md = crate::export::entry_markdown(&entry, &Local, Utc::now());
+                                self.copy(ui, md, "Entry");
+                            }
+                            Err(e) => self.error(format!("Notes saved, but copy failed: {e:#}")),
+                        }
+                    } else {
+                        self.info("Notes saved");
+                    }
+                }
+                Err(e) => self.error(format!("{e:#}")),
+            },
+            Action::SaveEntry { id, input } => {
+                let result = match id {
+                    Some(id) => self.store.update_entry(id, &input),
+                    None => self.store.add_entry(&input),
+                };
+                match result {
+                    Ok(_) => {
+                        self.dialog = None;
+                        self.reload();
+                        self.info(if id.is_some() {
+                            "Entry updated"
+                        } else {
+                            "Entry logged"
+                        });
+                    }
+                    Err(e) => {
+                        if let Some(Dialog::Entry(form)) = &mut self.dialog {
+                            form.set_error(format!("{e:#}"));
+                        }
+                    }
+                }
+            }
+            Action::Delete(id) => {
+                self.dialog = None;
+                match self.store.delete_entry(id) {
+                    Ok(()) => {
+                        self.reload();
+                        self.info("Entry deleted");
+                    }
+                    Err(e) => self.error(format!("{e:#}")),
+                }
+            }
+        }
+    }
+
+    // ---- Layout ----------------------------------------------------------
+
+    fn projects_panel(&mut self, ui: &mut Ui) {
+        ui.add_space(8.0);
+        ui.heading("Projects");
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut self.new_project)
+                    .hint_text("New project")
+                    .desired_width(160.0),
+            );
+            let submitted = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            if ui.button("Add").clicked() || submitted {
+                self.add_project();
+            }
+        });
+        ui.add_space(6.0);
+
+        if self.projects.is_empty() {
+            ui.weak("No projects yet. Add one above to start tracking.");
+            return;
+        }
+
+        let mut to_delete = None;
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.selectable_value(&mut self.project_filter, None, "All projects");
+            for p in &self.projects {
+                let filter = &mut self.project_filter;
+                egui::containers::Sides::new()
+                    .shrink_left()
+                    .truncate()
+                    .show(
+                        ui,
+                        |ui| {
+                            ui.selectable_value(filter, Some(p.id), &p.name)
+                                .on_hover_text(&p.name)
+                        },
+                        |ui| {
+                            let del = ui
+                                .small_button("×")
+                                .on_hover_text("Delete project (only if it has no entries)");
+                            if del.clicked() {
+                                to_delete = Some(p.id);
+                            }
+                        },
+                    );
+            }
+        });
+        if let Some(id) = to_delete {
+            self.delete_project(id);
+        }
+    }
+
+    fn timer_bar(&mut self, ui: &mut Ui) {
+        ui.add_space(8.0);
+        // `shrink_left`: the right-hand button is laid out first, so the timer
+        // controls get whatever width remains and never overlap it.
+        let has_projects = !self.projects.is_empty();
+        let (_, log_clicked) = egui::containers::Sides::new().shrink_left().show(
+            ui,
+            |ui| match self.running.clone() {
+                Some(running) => self.running_controls(ui, &running),
+                None => self.idle_controls(ui),
+            },
+            |ui| {
+                ui.add_enabled(has_projects, egui::Button::new("+ Log past entry"))
+                    .clicked()
+            },
+        );
+        if log_clicked {
+            let default = self.project_filter.or(self.timer_project);
+            self.dialog = Some(Dialog::Entry(EntryForm::log(default, Utc::now())));
+        }
+        ui.add_space(8.0);
+    }
+
+    fn running_controls(&mut self, ui: &mut Ui, running: &Entry) {
+        let secs = running.duration_secs(Utc::now());
+        ui.label(RichText::new(format_clock(secs)).monospace().size(26.0));
+        ui.vertical(|ui| {
+            ui.label(RichText::new(&running.task).strong());
+            ui.weak(&running.project_name);
+        });
+        ui.add_space(12.0);
+        if ui.button(RichText::new("■ Stop").size(16.0)).clicked() {
+            self.stop_timer();
+        }
+    }
+
+    fn idle_controls(&mut self, ui: &mut Ui) {
+        const START_WIDTH: f32 = 90.0;
+        project_picker(ui, "timer_project", &self.projects, &mut self.timer_project);
+        let task_width = (ui.available_width() - START_WIDTH).clamp(120.0, 360.0);
+        let resp = ui.add(
+            egui::TextEdit::singleline(&mut self.timer_task)
+                .hint_text("What are you working on?")
+                .desired_width(task_width),
+        );
+        let submitted = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+        let can_start = self.timer_project.is_some() && !self.timer_task.trim().is_empty();
+        let start = ui.add_enabled(
+            can_start,
+            egui::Button::new(RichText::new("▶ Start").size(16.0)),
+        );
+        if start.clicked() || (submitted && can_start) {
+            self.start_timer();
+        }
+    }
+
+    fn history(&mut self, ui: &mut Ui) {
+        let now = Utc::now();
+        let visible: Vec<&Entry> = self
+            .entries
+            .iter()
+            .filter(|e| self.project_filter.is_none_or(|p| e.project_id == p))
+            .collect();
+        let total: i64 = visible.iter().map(|e| e.duration_secs(now)).sum();
+
+        let mut period = self.period;
+        ui.horizontal(|ui| {
+            for p in Period::ALL {
+                ui.selectable_value(&mut period, p, p.label());
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(RichText::new(format_duration(total)).strong());
+                ui.weak("Total");
+            });
+        });
+        if period != self.period {
+            self.period = period;
+            self.reload();
+            return;
+        }
+        ui.separator();
+
+        if visible.is_empty() {
+            ui.add_space(24.0);
+            ui.vertical_centered(|ui| {
+                ui.weak(if self.projects.is_empty() {
+                    "Create a project on the left, then start a timer."
+                } else {
+                    "No entries in this period. Start a timer or log a past entry."
+                });
+            });
+            return;
+        }
+
+        let action = egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                entries::list(ui, &visible, now, &mut self.md_cache)
+            })
+            .inner;
+        match action {
+            RowAction::None => {}
+            RowAction::Copy { markdown, what } => self.copy(ui, markdown, what),
+            RowAction::Edit(id) => self.open_editor(id),
+            RowAction::Delete(id) => {
+                if let Some(e) = self.find_entry(id) {
+                    let label = format!("{} — {}", e.task, e.project_name);
+                    self.dialog = Some(Dialog::ConfirmDelete { id, label });
+                }
+            }
+        }
+    }
+
+    fn status_bar(&mut self, ui: &mut Ui) {
+        let now = ui.input(|i| i.time);
+        if let Some(t) = &mut self.toast {
+            let shown_at = *t.shown_at.get_or_insert(now);
+            if now - shown_at > t.ttl() {
+                self.toast = None;
+            }
+        }
+        ui.horizontal(|ui| match &self.toast {
+            Some(t) if t.is_error => {
+                ui.colored_label(ui.visuals().error_fg_color, &t.text);
+            }
+            Some(t) => {
+                ui.label(&t.text);
+            }
+            None => {
+                ui.weak("Ready");
+            }
+        });
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
+        egui::Panel::left("projects")
+            .resizable(false)
+            .exact_size(230.0)
+            .show(ui, |ui| self.projects_panel(ui));
+        egui::Panel::top("timer").show(ui, |ui| self.timer_bar(ui));
+        egui::CentralPanel::default().show(ui, |ui| self.history(ui));
+
+        if let Some(dialog) = &mut self.dialog {
+            let action = dialog.show(ui, &self.projects, &mut self.md_cache);
+            self.apply_dialog_action(ui, action);
+        }
+
+        // Tick the clock while a timer runs; otherwise only wake to expire a toast.
+        if self.running.is_some() {
+            ui.ctx().request_repaint_after(Duration::from_secs(1));
+        } else if self.toast.is_some() {
+            ui.ctx().request_repaint_after(Duration::from_millis(500));
+        }
+    }
+}
+
+/// Project dropdown shared by the timer bar and the entry form.
+fn project_picker(ui: &mut Ui, id: &str, projects: &[Project], selected: &mut Option<ProjectId>) {
+    let current = selected
+        .and_then(|id| projects.iter().find(|p| p.id == id))
+        .map_or("Choose project", |p| p.name.as_str());
+    egui::ComboBox::from_id_salt(id)
+        .selected_text(current)
+        .width(180.0)
+        .show_ui(ui, |ui| {
+            for p in projects {
+                ui.selectable_value(selected, Some(p.id), &p.name);
+            }
+        });
+}
