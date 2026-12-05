@@ -1,20 +1,56 @@
 name: Release
 
-# Publishing a GitHub Release (web UI: Releases > Draft a new release, with a
-# new tag like v0.1.0; or `gh release create v0.1.0`) builds Stint.dmg on a
-# Mac runner and attaches it to that release.
+# Fully automatic: on every push to main, if the version in Cargo.toml has no
+# GitHub Release yet, build the universal Stint.dmg on a Mac runner and publish
+# release v<version> with it. To ship, bump `version` in Cargo.toml (and
+# Cargo.lock) and push.
+#
+# If a build fails, nothing is published; the next push to main retries.
 # Run manually (Actions > Release > Run workflow) to build the .dmg as a
-# downloadable artifact without touching any release.
+# downloadable artifact; that also publishes if the version is unreleased.
 on:
-  release:
-    types: [published]
+  push:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
-  contents: write # upload the .dmg to the release
+  contents: write # create the tag and release, upload the .dmg
+
+# Never run two releases at once; queue instead of cancelling a build.
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 jobs:
-  macos:
+  check:
+    # A few seconds on Linux, so the expensive Mac job only runs when needed.
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      unreleased: ${{ steps.version.outputs.unreleased }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          if [ -z "$version" ]; then
+            echo "::error::Couldn't read version from Cargo.toml"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if gh release view "v$version" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "v$version is already released; nothing to do."
+            echo "unreleased=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "v$version is not released yet; building it."
+            echo "unreleased=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: check
+    if: needs.check.outputs.unreleased == 'true' || github.event_name == 'workflow_dispatch'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -22,17 +58,6 @@ jobs:
         with:
           targets: aarch64-apple-darwin, x86_64-apple-darwin
       - uses: Swatinem/rust-cache@v2
-
-      - name: Check tag matches Cargo.toml version
-        if: github.event_name == 'release'
-        env:
-          TAG: ${{ github.event.release.tag_name }}
-        run: |
-          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
-          if [ "$TAG" != "v$version" ]; then
-            echo "::error::Release tag $TAG does not match Cargo.toml version v$version"
-            exit 1
-          fi
 
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
@@ -44,9 +69,15 @@ jobs:
           path: dist/*.dmg
           if-no-files-found: error
 
-      - name: Attach .dmg to the release
-        if: github.event_name == 'release'
+      # Only after a successful build, so a failed build never leaves a
+      # half-made release behind. Creates the tag on the built commit.
+      - name: Publish release
+        if: needs.check.outputs.unreleased == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.event.release.tag_name }}
-        run: gh release upload "$TAG" dist/*.dmg --clobber
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          gh release create "v$VERSION" dist/*.dmg \
+            --target "$GITHUB_SHA" \
+            --title "Stint v$VERSION" \
+            --generate-notes

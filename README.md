@@ -62,13 +62,13 @@ Add `--universal` for an Apple Silicon + Intel build and `--dmg` to also produce
 
 ## Releasing a new version
 
-1. Bump `version` in `Cargo.toml`, then run `cargo build` so `Cargo.lock` updates. Commit and push both.
-2. On GitHub: **Releases → Draft a new release**, create a new tag matching the version
-   (e.g. `v0.2.0`) on `main`, then **Publish release**.
+Releases are automatic. Bump `version` in `Cargo.toml` (e.g. `0.1.0` → `0.2.0`), run
+`cargo build` so `Cargo.lock` picks up the new version, then commit both and push to `main`.
 
-GitHub Actions then builds the universal `.dmg` on a Mac runner and attaches it to that release
-(it takes about 10 minutes). It refuses to build if the tag doesn't match `Cargo.toml`.
-Every push to `main` also runs formatting, lint and tests on Linux.
+On every push to `main`, GitHub Actions checks whether that version has a GitHub Release yet.
+If it doesn't, it builds the universal `.dmg` on a Mac runner and publishes release `v0.2.0`
+with generated notes, which takes about 10 minutes. Pushes that don't change the version only run CI.
+If a build fails, nothing is published and the next push to `main` retries.
 
 ## Where your data lives
 
