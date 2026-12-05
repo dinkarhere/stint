@@ -4,6 +4,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod export;
+mod menubar;
 mod model;
 mod store;
 mod timefmt;
@@ -52,9 +53,9 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "Hours Tracker",
         options,
-        Box::new(|_cc| {
+        Box::new(|cc| {
             Ok(match open_store() {
-                Ok(store) => Box::new(ui::App::new(store)) as Box<dyn eframe::App>,
+                Ok(store) => Box::new(ui::App::new(store, &cc.egui_ctx)) as Box<dyn eframe::App>,
                 Err(e) => {
                     eprintln!("error: {e:#}");
                     Box::new(StartupError(format!("{e:#}")))

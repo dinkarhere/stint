@@ -150,6 +150,14 @@ impl Store {
         Ok(self.conn.query_row(&sql, [], entry_from_row).optional()?)
     }
 
+    /// The most recently started finished entry: what "Resume" restarts.
+    pub fn last_finished_entry(&self) -> Result<Option<Entry>> {
+        let sql = format!(
+            "{ENTRY_SELECT} WHERE e.ended_at IS NOT NULL ORDER BY e.started_at DESC, e.id DESC LIMIT 1"
+        );
+        Ok(self.conn.query_row(&sql, [], entry_from_row).optional()?)
+    }
+
     pub fn start_timer(
         &self,
         project_id: ProjectId,
@@ -339,6 +347,19 @@ mod tests {
         assert_eq!(stopped.duration_secs(t(0)), 3_600);
         assert!(store.running_entry().unwrap().is_none());
         assert!(store.stop_timer(running.id, t(5_000)).is_err());
+    }
+
+    #[test]
+    fn last_finished_entry_skips_running_and_picks_latest() {
+        let store = Store::open_in_memory().unwrap();
+        assert!(store.last_finished_entry().unwrap().is_none());
+        let p = store.add_project("Acme").unwrap();
+        store.add_entry(&input(p.id, 100, 200)).unwrap();
+        let mut later = input(p.id, 300, 400);
+        later.task = "Later".into();
+        store.add_entry(&later).unwrap();
+        store.start_timer(p.id, "Running", t(500)).unwrap();
+        assert_eq!(store.last_finished_entry().unwrap().unwrap().task, "Later");
     }
 
     #[test]

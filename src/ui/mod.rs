@@ -10,6 +10,7 @@ use chrono::{DateTime, Datelike, Local, NaiveDate, TimeZone, Utc};
 use egui::{Align, Key, Layout, RichText, Ui};
 use egui_commonmark::CommonMarkCache;
 
+use crate::menubar::{self, Command, MenuBar};
 use crate::model::{Entry, EntryId, Project, ProjectId, validate_name};
 use crate::store::Store;
 use crate::timefmt::{format_clock, format_duration};
@@ -83,36 +84,61 @@ pub struct App {
     projects: Vec<Project>,
     entries: Vec<Entry>,
     running: Option<Entry>,
+    /// What the menu bar / shortcut resumes when no timer is running.
+    last_finished: Option<Entry>,
 
     period: Period,
     project_filter: Option<ProjectId>,
     timer_project: Option<ProjectId>,
     timer_task: String,
+    /// Focus the task field on the next frame (shortcut pressed with no history).
+    focus_task: bool,
     new_project: String,
 
     dialog: Option<Dialog>,
     md_cache: CommonMarkCache,
     toast: Option<Toast>,
+
+    /// `None` where unsupported or if creating it failed; the app works without it.
+    menubar: Option<MenuBar>,
+    /// Set by Quit so the close request isn't turned into "hide to menu bar".
+    quitting: bool,
 }
 
 impl App {
-    pub fn new(store: Store) -> Self {
+    pub fn new(store: Store, ctx: &egui::Context) -> Self {
+        let (menubar, warning) = match MenuBar::new(ctx) {
+            Ok((bar, warning)) => (Some(bar), warning),
+            Err(e) => {
+                // Expected on non-macOS platforms; only worth surfacing on macOS.
+                let msg = format!("Menu bar timer unavailable: {e:#}");
+                eprintln!("{msg}");
+                (None, cfg!(target_os = "macos").then_some(msg))
+            }
+        };
         let mut app = Self {
             store,
             projects: Vec::new(),
             entries: Vec::new(),
             running: None,
+            last_finished: None,
             period: Period::Week,
             project_filter: None,
             timer_project: None,
             timer_task: String::new(),
+            focus_task: false,
             new_project: String::new(),
             dialog: None,
             md_cache: CommonMarkCache::default(),
             toast: None,
+            menubar,
+            quitting: false,
         };
         app.reload();
         app.timer_project = app.projects.first().map(|p| p.id);
+        if let Some(w) = warning {
+            app.error(w);
+        }
         app
     }
 
@@ -124,13 +150,15 @@ impl App {
                 self.store.list_projects()?,
                 self.store.running_entry()?,
                 self.store.list_entries(since)?,
+                self.store.last_finished_entry()?,
             ))
         })();
         match result {
-            Ok((projects, running, entries)) => {
+            Ok((projects, running, entries, last_finished)) => {
                 self.projects = projects;
                 self.running = running;
                 self.entries = entries;
+                self.last_finished = last_finished;
                 let exists = |id: Option<ProjectId>| {
                     id.is_some_and(|id| self.projects.iter().any(|p| p.id == id))
                 };
@@ -221,6 +249,56 @@ impl App {
                 self.error(format!("{e:#}"));
                 self.reload();
             }
+        }
+    }
+
+    /// Global shortcut / menu bar: stop if running (and show the notes
+    /// dialog), otherwise resume the last task, otherwise ask for a task.
+    fn toggle_timer(&mut self, ctx: &egui::Context) {
+        if self.running.is_some() {
+            self.stop_timer();
+            show_window(ctx);
+            return;
+        }
+        let Some(last) = self.last_finished.clone() else {
+            self.focus_task = true;
+            show_window(ctx);
+            return;
+        };
+        match self
+            .store
+            .start_timer(last.project_id, &last.task, Utc::now())
+        {
+            Ok(_) => {
+                self.reload();
+                self.info(format!("Resumed \"{}\"", last.task));
+            }
+            Err(e) => {
+                self.error(format!("{e:#}"));
+                show_window(ctx);
+            }
+        }
+    }
+
+    fn handle_menubar(&mut self, ctx: &egui::Context) {
+        let Some(bar) = &mut self.menubar else { return };
+        for command in bar.poll() {
+            match command {
+                Command::Toggle => self.toggle_timer(ctx),
+                Command::ShowWindow => show_window(ctx),
+                Command::Quit => {
+                    self.quitting = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+        let view = menubar::view(
+            self.running.as_ref(),
+            self.last_finished.as_ref(),
+            Utc::now(),
+        );
+        if let Some(bar) = &mut self.menubar {
+            bar.update(&view);
         }
     }
 
@@ -395,12 +473,23 @@ impl App {
                 .hint_text("What are you working on?")
                 .desired_width(task_width),
         );
+        if std::mem::take(&mut self.focus_task) {
+            resp.request_focus();
+        }
         let submitted = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
         let can_start = self.timer_project.is_some() && !self.timer_task.trim().is_empty();
         let start = ui.add_enabled(
             can_start,
             egui::Button::new(RichText::new("▶ Start").size(16.0)),
         );
+        let start = if self.menubar.is_some() {
+            start.on_hover_text(format!(
+                "Tip: {} starts/stops the timer from any app",
+                menubar::SHORTCUT_TEXT
+            ))
+        } else {
+            start
+        };
         if start.clicked() || (submitted && can_start) {
             self.start_timer();
         }
@@ -486,7 +575,30 @@ impl App {
 }
 
 impl eframe::App for App {
+    /// Runs every frame, and also while the window is hidden in the menu bar.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.handle_menubar(ctx);
+
+        // Tick the clock (window and menu bar) while a timer runs;
+        // otherwise only wake to expire a toast.
+        if self.running.is_some() {
+            ctx.request_repaint_after(Duration::from_secs(1));
+        } else if self.toast.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
+    }
+
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        // With a menu bar item, closing the window hides it so the timer stays
+        // visible up top; Quit (menu bar or ⌘Q) actually exits.
+        let close_requested = ui.input(|i| i.viewport().close_requested());
+        if close_requested && self.menubar.is_some() && !self.quitting {
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+
         egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
         egui::Panel::left("projects")
             .resizable(false)
@@ -499,14 +611,13 @@ impl eframe::App for App {
             let action = dialog.show(ui, &self.projects, &mut self.md_cache);
             self.apply_dialog_action(ui, action);
         }
-
-        // Tick the clock while a timer runs; otherwise only wake to expire a toast.
-        if self.running.is_some() {
-            ui.ctx().request_repaint_after(Duration::from_secs(1));
-        } else if self.toast.is_some() {
-            ui.ctx().request_repaint_after(Duration::from_millis(500));
-        }
     }
+}
+
+fn show_window(ctx: &egui::Context) {
+    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
 }
 
 /// Project dropdown shared by the timer bar and the entry form.

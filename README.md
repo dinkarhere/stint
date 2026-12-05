@@ -10,6 +10,17 @@ A small, fast desktop app for tracking hours per project and task, written in Ru
 - **Log past entries**: **+ Log past entry** lets you add work you forgot to time. Overnight work is supported by setting the end date.
 - **Edit/Delete** any finished entry. A running timer survives quitting the app.
 
+## Menu bar timer and global shortcut (macOS)
+
+- The menu bar shows **⏱ 0:47:12** while a timer runs, or **⏱** when idle. Click it to stop the
+  timer, resume your last task, show the window, or quit.
+- **⌃⌥T** (Control-Option-T) works from any app:
+  - if a timer is running, it stops it and opens the notes editor;
+  - otherwise it resumes your most recent task;
+  - if you've never tracked anything, it opens the window ready for a task name.
+- Closing the window hides it; the menu bar timer keeps going. Use **Quit** in the menu bar (or ⌘Q) to exit.
+- If another app already uses ⌃⌥T, the status bar says so and the rest still works.
+
 Example of what **Copy** produces:
 
 ```markdown
@@ -70,6 +81,7 @@ cargo clippy --all-targets
 | `src/timefmt.rs` | Duration formatting and parsing of local date/time input |
 | `src/export.rs` | Markdown produced by the Copy buttons |
 | `src/ui/` | egui window: sidebar, timer bar, history list, dialogs |
+| `src/menubar/` | Menu bar item and global shortcut (`macos.rs`); shared, tested display logic in `mod.rs` |
 
 Schema changes go in `MIGRATIONS` in `src/store.rs`. Always append a new migration and never edit
 an existing one. Each migration runs once, in a transaction, tracked by `PRAGMA user_version`.
