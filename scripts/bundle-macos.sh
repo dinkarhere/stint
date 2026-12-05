@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Builds "Hours Tracker.app" into ./dist. Run on a Mac.
+# Builds "Stint.app" (and optionally a .dmg installer) into ./dist. Run on a Mac.
 #
-#   ./scripts/bundle-macos.sh             # for this Mac's CPU
-#   ./scripts/bundle-macos.sh --universal # Apple Silicon + Intel in one app
+#   ./scripts/bundle-macos.sh                   # app for this Mac's CPU
+#   ./scripts/bundle-macos.sh --universal       # Apple Silicon + Intel in one app
+#   ./scripts/bundle-macos.sh --universal --dmg # ...plus dist/Stint-<version>.dmg
 set -euo pipefail
 
 if [[ "$(uname -s)" != "Darwin" ]]; then
@@ -10,23 +11,33 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
   exit 1
 fi
 
+UNIVERSAL=false
+DMG=false
+for arg in "$@"; do
+  case "$arg" in
+    --universal) UNIVERSAL=true ;;
+    --dmg) DMG=true ;;
+    *) echo "error: unknown option $arg" >&2; exit 2 ;;
+  esac
+done
+
 cd "$(dirname "$0")/.."
-APP_NAME="Hours Tracker"
-BIN="hours-tracker"
+APP_NAME="Stint"
+BIN="stint"
 VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
 APP="dist/${APP_NAME}.app"
 
-if [[ "${1:-}" == "--universal" ]]; then
+if $UNIVERSAL; then
   rustup target add aarch64-apple-darwin x86_64-apple-darwin
-  cargo build --release --target aarch64-apple-darwin
-  cargo build --release --target x86_64-apple-darwin
+  cargo build --release --locked --target aarch64-apple-darwin
+  cargo build --release --locked --target x86_64-apple-darwin
   mkdir -p target/universal
   lipo -create -output "target/universal/${BIN}" \
     "target/aarch64-apple-darwin/release/${BIN}" \
     "target/x86_64-apple-darwin/release/${BIN}"
   BUILT="target/universal/${BIN}"
 else
-  cargo build --release
+  cargo build --release --locked
   BUILT="target/release/${BIN}"
 fi
 
@@ -41,7 +52,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <dict>
   <key>CFBundleName</key><string>${APP_NAME}</string>
   <key>CFBundleDisplayName</key><string>${APP_NAME}</string>
-  <key>CFBundleIdentifier</key><string>com.hours-tracker.app</string>
+  <key>CFBundleIdentifier</key><string>com.stint.Stint</string>
   <key>CFBundleExecutable</key><string>${BIN}</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>${VERSION}</string>
@@ -53,8 +64,21 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-# Ad-hoc signature so Gatekeeper on Apple Silicon will launch a locally built app.
+# Ad-hoc signature: required for Apple Silicon to launch the binary at all.
+# It is not a Developer ID signature, so downloaded copies still need
+# right-click > Open the first time (see README).
 codesign --force --deep --sign - "$APP"
-
 echo "Built: $APP"
-echo "Install: cp -R \"$APP\" /Applications/"
+
+if $DMG; then
+  DMG_PATH="dist/${APP_NAME}-${VERSION}.dmg"
+  STAGING="$(mktemp -d)"
+  trap 'rm -rf "$STAGING"' EXIT
+  cp -R "$APP" "$STAGING/"
+  ln -s /Applications "$STAGING/Applications"  # drag-to-install target
+  rm -f "$DMG_PATH"
+  hdiutil create -volname "$APP_NAME" -srcfolder "$STAGING" -ov -format UDZO "$DMG_PATH"
+  echo "Built: $DMG_PATH"
+else
+  echo "Install: cp -R \"$APP\" /Applications/"
+fi

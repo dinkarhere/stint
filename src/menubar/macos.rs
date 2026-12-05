@@ -30,9 +30,9 @@ impl MenuBar {
     pub fn new(ctx: &egui::Context) -> Result<(Self, Option<String>)> {
         let status = MenuItem::new("Not tracking", false, None);
         let toggle = MenuItem::new("Start a timer…", true, None);
-        let show = MenuItem::new("Show Hours Tracker", true, None);
+        let show = MenuItem::new("Show Stint", true, None);
         let hint = MenuItem::new(format!("{SHORTCUT_LABEL} toggles the timer"), false, None);
-        let quit = MenuItem::new("Quit Hours Tracker", true, None);
+        let quit = MenuItem::new("Quit Stint", true, None);
         let menu = Menu::new();
         menu.append_items(&[
             &status,
@@ -47,7 +47,7 @@ impl MenuBar {
 
         let tray = TrayIconBuilder::new()
             .with_title("⏱")
-            .with_tooltip("Hours Tracker")
+            .with_tooltip("Stint")
             .with_menu(Box::new(menu))
             .build()
             .context("creating menu bar item")?;

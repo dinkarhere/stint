@@ -1884,21 +1884,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
-name = "hours-tracker"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "chrono",
- "directories",
- "eframe",
- "egui",
- "egui_commonmark",
- "global-hotkey",
- "rusqlite",
- "tray-icon",
-]
-
-[[package]]
 name = "iana-time-zone"
 version = "0.1.65"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3652,6 +3637,21 @@ name = "static_assertions"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
+
+[[package]]
+name = "stint"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "directories",
+ "eframe",
+ "egui",
+ "egui_commonmark",
+ "global-hotkey",
+ "rusqlite",
+ "tray-icon",
+]
 
 [[package]]
 name = "strict-num"

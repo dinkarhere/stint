@@ -1,8 +1,8 @@
 [package]
-name = "hours-tracker"
+name = "stint"
 version = "0.1.0"
 edition = "2024"
-description = "A simple desktop app to track hours per project and task, with Markdown notes."
+description = "Stint: a simple Mac time tracker with a menu bar timer and Markdown notes."
 license = "MIT"
 
 [dependencies]

@@ -1,6 +1,7 @@
-# Hours Tracker
+# Stint
 
-A small, fast desktop app for tracking hours per project and task, written in Rust.
+A small, fast Mac time tracker written in Rust: track hours per project and task, keep
+Markdown notes for each session, and copy them straight into Notion or any notes app.
 
 - **Projects**: add them in the sidebar, click one to filter the history.
 - **Timer**: pick a project, type a task, press **Start** (or Enter). **Stop** opens a notes editor.
@@ -10,7 +11,7 @@ A small, fast desktop app for tracking hours per project and task, written in Ru
 - **Log past entries**: **+ Log past entry** lets you add work you forgot to time. Overnight work is supported by setting the end date.
 - **Edit/Delete** any finished entry. A running timer survives quitting the app.
 
-## Menu bar timer and global shortcut (macOS)
+## Menu bar timer and global shortcut
 
 - The menu bar shows **⏱ 0:47:12** while a timer runs, or **⏱** when idle. Click it to stop the
   timer, resume your last task, show the window, or quit.
@@ -32,37 +33,59 @@ Example of what **Copy** produces:
 - Next: review with team
 ```
 
-## Run it on your Mac
+## Install
+
+1. Download the latest `Stint-<version>.dmg` from this repo's **Releases** page.
+2. Open it and drag **Stint** onto **Applications**.
+3. The first time, macOS blocks it because it isn't signed with a paid Apple Developer ID:
+   - **macOS 15 (Sequoia) or later:** open Stint once, then go to System Settings →
+     Privacy & Security, scroll down, and click **Open Anyway**.
+   - **Older macOS:** right-click Stint in Applications → **Open** → **Open**.
+
+   After that it opens normally. The app runs on both Apple Silicon and Intel Macs.
+
+To start Stint automatically: System Settings → General → Login Items → add Stint.
+
+## Build it yourself
 
 You need Rust: <https://rustup.rs>.
-
-```bash
-cargo run --release
-```
-
-### Build a proper `.app`
 
 ```bash
 ./scripts/bundle-macos.sh
 ```
 
 ```bash
-cp -R "dist/Hours Tracker.app" /Applications/
+cp -R dist/Stint.app /Applications/
 ```
 
-Pass `--universal` to build one app that runs on both Apple Silicon and Intel Macs.
-The app is ad-hoc signed. If macOS still blocks it the first time, right-click the app and choose **Open**.
+Add `--universal` for an Apple Silicon + Intel build and `--dmg` to also produce an installer.
+
+## Releasing a new version
+
+1. Bump `version` in `Cargo.toml`, then run `cargo build` so `Cargo.lock` updates. Commit both.
+2. Tag and push. The tag must match the version:
+
+   ```bash
+   git tag v0.2.0
+   ```
+
+   ```bash
+   git push origin main v0.2.0
+   ```
+
+GitHub Actions builds the universal `.dmg` on a Mac runner and publishes it as a Release.
+Every push to `main` also runs formatting, lint and tests on Linux.
 
 ## Where your data lives
 
 A single SQLite file:
 
 ```
-~/Library/Application Support/com.hours-tracker.Hours-Tracker/hours.sqlite3
+~/Library/Application Support/com.stint.Stint/stint.sqlite3
 ```
 
 Back it up by copying that file. To use a different file (for example, for testing), set
-`HOURS_TRACKER_DB=/path/to/file.sqlite3`.
+`STINT_DB=/path/to/file.sqlite3`.
 
 ## Development
 

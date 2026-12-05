@@ -45,7 +45,7 @@ impl Dialog {
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
             return Action::Cancel;
         }
-        Modal::new(Id::unique("hours_tracker_dialog"))
+        Modal::new(Id::unique("stint_dialog"))
             .show(&ctx, |ui| {
                 ui.set_width(560.0);
                 match self {
