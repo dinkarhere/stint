@@ -62,18 +62,12 @@ Add `--universal` for an Apple Silicon + Intel build and `--dmg` to also produce
 
 ## Releasing a new version
 
-1. Bump `version` in `Cargo.toml`, then run `cargo build` so `Cargo.lock` updates. Commit both.
-2. Tag and push. The tag must match the version:
+1. Bump `version` in `Cargo.toml`, then run `cargo build` so `Cargo.lock` updates. Commit and push both.
+2. On GitHub: **Releases → Draft a new release**, create a new tag matching the version
+   (e.g. `v0.2.0`) on `main`, then **Publish release**.
 
-   ```bash
-   git tag v0.2.0
-   ```
-
-   ```bash
-   git push origin main v0.2.0
-   ```
-
-GitHub Actions builds the universal `.dmg` on a Mac runner and publishes it as a Release.
+GitHub Actions then builds the universal `.dmg` on a Mac runner and attaches it to that release
+(it takes about 10 minutes). It refuses to build if the tag doesn't match `Cargo.toml`.
 Every push to `main` also runs formatting, lint and tests on Linux.
 
 ## Where your data lives
