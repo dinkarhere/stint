@@ -12,6 +12,10 @@ pub const MAX_NOTES_LEN: usize = 100_000;
 pub struct Project {
     pub id: ProjectId,
     pub name: String,
+    /// The page in the Notion Projects database this project mirrors.
+    pub notion_id: Option<String>,
+    /// Inactive projects stay for history but aren't offered for new timers.
+    pub active: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

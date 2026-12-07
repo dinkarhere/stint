@@ -7,10 +7,12 @@ use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::model::{Entry, EntryId, Project, ProjectId};
+use crate::notion::{EntryJob, RemoteProject};
 
 /// Ordered schema migrations; `PRAGMA user_version` records how many have run.
 /// Never edit an existing entry: append a new one instead.
-const MIGRATIONS: &[&str] = &[r#"
+const MIGRATIONS: &[&str] = &[
+    r#"
     CREATE TABLE projects (
         id         INTEGER PRIMARY KEY,
         name       TEXT    NOT NULL UNIQUE COLLATE NOCASE,
@@ -29,7 +31,24 @@ const MIGRATIONS: &[&str] = &[r#"
     -- At most one running timer at any time.
     CREATE UNIQUE INDEX idx_entries_single_running ON entries((ended_at IS NULL))
         WHERE ended_at IS NULL;
-"#];
+"#,
+    r#"
+    -- Notion sync. Projects can mirror a Notion "Projects" page; inactive ones
+    -- (no longer Active/Recurring in Notion) stay for history but can't be timed.
+    ALTER TABLE projects ADD COLUMN notion_id TEXT;
+    ALTER TABLE projects ADD COLUMN active INTEGER NOT NULL DEFAULT 1;
+    CREATE UNIQUE INDEX idx_projects_notion_id ON projects(notion_id)
+        WHERE notion_id IS NOT NULL;
+    -- `rev` is bumped on every change; Notion is up to date when synced_rev = rev.
+    -- Entries that existed before this migration start in sync (not uploaded).
+    ALTER TABLE entries ADD COLUMN notion_page_id TEXT;
+    ALTER TABLE entries ADD COLUMN rev INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE entries ADD COLUMN synced_rev INTEGER NOT NULL DEFAULT 0;
+    CREATE INDEX idx_entries_unsynced ON entries(id) WHERE rev > synced_rev;
+    -- Notion pages of deleted entries, waiting to be moved to Notion's trash.
+    CREATE TABLE notion_trash (page_id TEXT PRIMARY KEY);
+"#,
+];
 
 const ENTRY_SELECT: &str = "
     SELECT e.id, e.project_id, p.name, e.task, e.started_at, e.ended_at, e.notes
@@ -96,13 +115,15 @@ impl Store {
     // ---- Projects --------------------------------------------------------
 
     pub fn list_projects(&self) -> Result<Vec<Project>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT id, name FROM projects ORDER BY name COLLATE NOCASE")?;
+        let mut stmt = self.conn.prepare(
+            "SELECT id, name, notion_id, active FROM projects ORDER BY name COLLATE NOCASE",
+        )?;
         let rows = stmt.query_map([], |r| {
             Ok(Project {
                 id: r.get(0)?,
                 name: r.get(1)?,
+                notion_id: r.get(2)?,
+                active: r.get(3)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -125,6 +146,8 @@ impl Store {
         Ok(Project {
             id: self.conn.last_insert_rowid(),
             name: name.to_owned(),
+            notion_id: None,
+            active: true,
         })
     }
 
@@ -168,7 +191,7 @@ impl Store {
             bail!("A timer is already running. Stop it first.");
         }
         self.conn.execute(
-            "INSERT INTO entries (project_id, task, started_at) VALUES (?1, ?2, ?3)",
+            "INSERT INTO entries (project_id, task, started_at, rev) VALUES (?1, ?2, ?3, 1)",
             params![project_id, task, now.timestamp()],
         )?;
         self.entry(self.conn.last_insert_rowid())
@@ -177,7 +200,8 @@ impl Store {
     pub fn stop_timer(&self, id: EntryId, now: DateTime<Utc>) -> Result<Entry> {
         // MAX() guards against the system clock moving backwards while running.
         let changed = self.conn.execute(
-            "UPDATE entries SET ended_at = MAX(started_at, ?2) WHERE id = ?1 AND ended_at IS NULL",
+            "UPDATE entries SET ended_at = MAX(started_at, ?2), rev = rev + 1
+             WHERE id = ?1 AND ended_at IS NULL",
             params![id, now.timestamp()],
         )?;
         if changed == 0 {
@@ -210,8 +234,8 @@ impl Store {
     pub fn add_entry(&self, input: &EntryInput) -> Result<Entry> {
         check_range(input)?;
         self.conn.execute(
-            "INSERT INTO entries (project_id, task, started_at, ended_at, notes)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO entries (project_id, task, started_at, ended_at, notes, rev)
+             VALUES (?1, ?2, ?3, ?4, ?5, 1)",
             params![
                 input.project_id,
                 input.task,
@@ -227,7 +251,8 @@ impl Store {
     pub fn update_entry(&self, id: EntryId, input: &EntryInput) -> Result<Entry> {
         check_range(input)?;
         let changed = self.conn.execute(
-            "UPDATE entries SET project_id = ?2, task = ?3, started_at = ?4, ended_at = ?5, notes = ?6
+            "UPDATE entries SET project_id = ?2, task = ?3, started_at = ?4, ended_at = ?5, notes = ?6,
+                                rev = rev + 1
              WHERE id = ?1 AND ended_at IS NOT NULL",
             params![
                 id,
@@ -246,7 +271,7 @@ impl Store {
 
     pub fn update_notes(&self, id: EntryId, notes: &str) -> Result<()> {
         let changed = self.conn.execute(
-            "UPDATE entries SET notes = ?2 WHERE id = ?1",
+            "UPDATE entries SET notes = ?2, rev = rev + 1 WHERE id = ?1",
             params![id, notes],
         )?;
         if changed == 0 {
@@ -255,11 +280,148 @@ impl Store {
         Ok(())
     }
 
-    pub fn delete_entry(&self, id: EntryId) -> Result<()> {
-        self.conn
-            .execute("DELETE FROM entries WHERE id = ?1", [id])?;
+    /// Deletes an entry; if it was logged to Notion, queues that page for the trash.
+    pub fn delete_entry(&mut self, id: EntryId) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT OR IGNORE INTO notion_trash (page_id)
+             SELECT notion_page_id FROM entries WHERE id = ?1 AND notion_page_id IS NOT NULL",
+            [id],
+        )?;
+        tx.execute("DELETE FROM entries WHERE id = ?1", [id])?;
+        tx.commit()?;
         Ok(())
     }
+
+    // ---- Notion sync -----------------------------------------------------
+
+    /// Mirrors the Notion project list: links/renames/inserts each one and
+    /// deactivates every other project, so the timer only offers Notion's.
+    /// Existing rows are never deleted, so history keeps its project names.
+    pub fn sync_projects(&mut self, remote: &[RemoteProject]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute("UPDATE projects SET active = 0", [])?;
+        for p in remote {
+            let by_notion: Option<ProjectId> = tx
+                .query_row(
+                    "SELECT id FROM projects WHERE notion_id = ?1",
+                    [&p.notion_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            // A local project with the same name is adopted rather than duplicated.
+            let id = match by_notion {
+                Some(id) => Some(id),
+                None => tx
+                    .query_row(
+                        "SELECT id FROM projects WHERE name = ?1 AND notion_id IS NULL",
+                        [&p.name],
+                        |r| r.get(0),
+                    )
+                    .optional()?,
+            };
+            let name = unique_project_name(&tx, &p.name, id)?;
+            match id {
+                Some(id) => tx.execute(
+                    "UPDATE projects SET name = ?2, notion_id = ?3, active = 1 WHERE id = ?1",
+                    params![id, name, p.notion_id],
+                )?,
+                None => tx.execute(
+                    "INSERT INTO projects (name, created_at, notion_id, active) VALUES (?1, ?2, ?3, 1)",
+                    params![name, Utc::now().timestamp(), p.notion_id],
+                )?,
+            };
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Finished entries whose latest change hasn't reached Notion, oldest first.
+    pub fn unsynced_entries(&self, limit: usize) -> Result<Vec<EntryJob>> {
+        let sql = format!(
+            "SELECT e.id, e.project_id, p.name, e.task, e.started_at, e.ended_at, e.notes,
+                    e.rev, e.notion_page_id, p.notion_id
+             FROM entries e JOIN projects p ON p.id = e.project_id
+             WHERE e.ended_at IS NOT NULL AND e.rev > e.synced_rev
+             ORDER BY e.started_at, e.id LIMIT {limit}"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map([], |r| {
+            Ok(EntryJob {
+                entry: entry_from_row(r)?,
+                rev: r.get(7)?,
+                page_id: r.get(8)?,
+                project_page_id: r.get(9)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn unsynced_count(&self) -> Result<i64> {
+        Ok(self.conn.query_row(
+            "SELECT (SELECT COUNT(*) FROM entries WHERE ended_at IS NOT NULL AND rev > synced_rev)
+                  + (SELECT COUNT(*) FROM notion_trash)",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Records that `rev` of an entry now lives on Notion page `page_id`.
+    /// If the entry was deleted while uploading, the new page is trashed instead.
+    pub fn mark_synced(&self, id: EntryId, rev: i64, page_id: &str) -> Result<()> {
+        let changed = self.conn.execute(
+            "UPDATE entries SET synced_rev = MAX(synced_rev, ?2), notion_page_id = ?3 WHERE id = ?1",
+            params![id, rev, page_id],
+        )?;
+        if changed == 0 {
+            self.conn.execute(
+                "INSERT OR IGNORE INTO notion_trash (page_id) VALUES (?1)",
+                [page_id],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// The entry's Notion page is gone; the next sync creates a fresh one.
+    pub fn forget_page(&self, id: EntryId) -> Result<()> {
+        self.conn.execute(
+            "UPDATE entries SET notion_page_id = NULL WHERE id = ?1",
+            [id],
+        )?;
+        Ok(())
+    }
+
+    pub fn pending_trash(&self, limit: usize) -> Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare(&format!("SELECT page_id FROM notion_trash LIMIT {limit}"))?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn trash_done(&self, page_id: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM notion_trash WHERE page_id = ?1", [page_id])?;
+        Ok(())
+    }
+}
+
+/// `base`, or `base (2)`, `base (3)`… whichever no other project uses.
+fn unique_project_name(conn: &Connection, base: &str, except: Option<ProjectId>) -> Result<String> {
+    let taken = |name: &str| -> Result<bool> {
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM projects WHERE name = ?1 AND id IS NOT ?2)",
+            params![name, except],
+            |r| r.get(0),
+        )?)
+    };
+    let mut name = base.to_owned();
+    let mut n = 2;
+    while taken(&name)? {
+        name = format!("{base} ({n})");
+        n += 1;
+    }
+    Ok(name)
 }
 
 fn check_range(input: &EntryInput) -> Result<()> {
@@ -385,7 +547,7 @@ mod tests {
 
     #[test]
     fn manual_entries_crud_and_listing() {
-        let store = Store::open_in_memory().unwrap();
+        let mut store = Store::open_in_memory().unwrap();
         let p = store.add_project("Acme").unwrap();
         let old = store.add_entry(&input(p.id, 100, 200)).unwrap();
         let new = store.add_entry(&input(p.id, 1_000, 2_000)).unwrap();
@@ -429,5 +591,117 @@ mod tests {
         assert!(store.delete_project(used.id).is_err());
         store.delete_project(unused.id).unwrap();
         assert_eq!(store.list_projects().unwrap().len(), 1);
+    }
+
+    fn remote(id: &str, name: &str) -> RemoteProject {
+        RemoteProject {
+            notion_id: id.into(),
+            name: name.into(),
+        }
+    }
+
+    #[test]
+    fn entries_sync_only_when_finished_and_changed() {
+        let mut store = Store::open_in_memory().unwrap();
+        let p = store.add_project("Acme").unwrap();
+        let running = store.start_timer(p.id, "T", t(1_000)).unwrap();
+        assert!(store.unsynced_entries(10).unwrap().is_empty());
+
+        store.stop_timer(running.id, t(2_000)).unwrap();
+        let jobs = store.unsynced_entries(10).unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].page_id, None);
+        let rev = jobs[0].rev;
+
+        // A notes edit during the upload bumps rev, so it is sent again.
+        store.update_notes(running.id, "later").unwrap();
+        store.mark_synced(running.id, rev, "page-1").unwrap();
+        let again = store.unsynced_entries(10).unwrap();
+        assert_eq!(again.len(), 1);
+        assert_eq!(again[0].page_id.as_deref(), Some("page-1"));
+
+        store
+            .mark_synced(running.id, again[0].rev, "page-1")
+            .unwrap();
+        assert!(store.unsynced_entries(10).unwrap().is_empty());
+        assert_eq!(store.unsynced_count().unwrap(), 0);
+
+        // Deleting a logged entry queues its page for Notion's trash.
+        store.delete_entry(running.id).unwrap();
+        assert_eq!(store.pending_trash(10).unwrap(), ["page-1"]);
+        store.trash_done("page-1").unwrap();
+        assert_eq!(store.unsynced_count().unwrap(), 0);
+    }
+
+    #[test]
+    fn page_created_for_deleted_entry_is_trashed() {
+        let mut store = Store::open_in_memory().unwrap();
+        let p = store.add_project("Acme").unwrap();
+        let e = store.add_entry(&input(p.id, 1, 2)).unwrap();
+        store.delete_entry(e.id).unwrap();
+        assert!(store.pending_trash(10).unwrap().is_empty());
+        store.mark_synced(e.id, 1, "orphan").unwrap();
+        assert_eq!(store.pending_trash(10).unwrap(), ["orphan"]);
+    }
+
+    #[test]
+    fn notion_projects_are_mirrored() {
+        let mut store = Store::open_in_memory().unwrap();
+        let local = store.add_project("Joe's Condo").unwrap();
+        let other = store.add_project("Old stuff").unwrap();
+        store.add_entry(&input(other.id, 1, 2)).unwrap();
+
+        store
+            .sync_projects(&[
+                remote("n1", "joe's condo"),
+                remote("n2", "OpsyOS"),
+                remote("n3", "OpsyOS"),
+            ])
+            .unwrap();
+        let projects = store.list_projects().unwrap();
+        let find = |name: &str| projects.iter().find(|p| p.name == name).unwrap().clone();
+        // Same-named local project is adopted, keeping its id and entries.
+        let adopted = find("joe's condo");
+        assert_eq!(adopted.id, local.id);
+        assert_eq!(adopted.notion_id.as_deref(), Some("n1"));
+        // Duplicate Notion names get a suffix instead of failing.
+        assert!(find("OpsyOS").active);
+        assert_eq!(find("OpsyOS (2)").notion_id.as_deref(), Some("n3"));
+        // Local-only projects stay for history but can't be timed.
+        assert!(!find("Old stuff").active);
+
+        // Renamed in Notion, and n2 is no longer Active.
+        store
+            .sync_projects(&[remote("n1", "Joe Condo Site"), remote("n3", "OpsyOS")])
+            .unwrap();
+        let projects = store.list_projects().unwrap();
+        let by_id = |id: &str| {
+            projects
+                .iter()
+                .find(|p| p.notion_id.as_deref() == Some(id))
+                .unwrap()
+        };
+        assert_eq!(by_id("n1").name, "Joe Condo Site");
+        assert!(!by_id("n2").active);
+        assert!(by_id("n3").active);
+        assert_eq!(by_id("n3").name, "OpsyOS (2)");
+    }
+
+    #[test]
+    fn upgrade_keeps_data_and_does_not_upload_history() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(MIGRATIONS[0]).unwrap();
+        conn.pragma_update(None, "user_version", 1).unwrap();
+        conn.execute_batch(
+            "INSERT INTO projects (id, name, created_at) VALUES (1, 'Acme', 0);
+             INSERT INTO entries (project_id, task, started_at, ended_at, notes)
+                 VALUES (1, 'Old', 10, 20, 'n');",
+        )
+        .unwrap();
+        let store = Store::init(conn).unwrap();
+        let projects = store.list_projects().unwrap();
+        assert!(projects[0].active && projects[0].notion_id.is_none());
+        assert_eq!(store.list_entries(None).unwrap()[0].task, "Old");
+        assert!(store.unsynced_entries(10).unwrap().is_empty());
     }
 }

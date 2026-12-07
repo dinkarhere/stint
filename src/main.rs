@@ -6,6 +6,7 @@
 mod export;
 mod menubar;
 mod model;
+mod notion;
 mod store;
 mod timefmt;
 mod ui;

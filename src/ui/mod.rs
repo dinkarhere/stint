@@ -12,9 +12,10 @@ use egui_commonmark::CommonMarkCache;
 
 use crate::menubar::{self, Command, MenuBar};
 use crate::model::{Entry, EntryId, Project, ProjectId, validate_name};
+use crate::notion::{self, NotionSync, SyncStatus};
 use crate::store::Store;
 use crate::timefmt::{format_clock, format_duration};
-use dialogs::{Action, Dialog, EntryForm, NotesDialog};
+use dialogs::{Action, Dialog, EntryForm, NotesDialog, NotionDialog};
 use entries::RowAction;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,6 +102,7 @@ pub struct App {
 
     /// `None` where unsupported or if creating it failed; the app works without it.
     menubar: Option<MenuBar>,
+    notion: NotionSync,
     /// Set by Quit so the close request isn't turned into "hide to menu bar".
     quitting: bool,
 }
@@ -132,10 +134,10 @@ impl App {
             md_cache: CommonMarkCache::default(),
             toast: None,
             menubar,
+            notion: NotionSync::start(ctx, notion::token::load()),
             quitting: false,
         };
         app.reload();
-        app.timer_project = app.projects.first().map(|p| p.id);
         if let Some(w) = warning {
             app.error(w);
         }
@@ -159,13 +161,17 @@ impl App {
                 self.running = running;
                 self.entries = entries;
                 self.last_finished = last_finished;
-                let exists = |id: Option<ProjectId>| {
-                    id.is_some_and(|id| self.projects.iter().any(|p| p.id == id))
+                let exists = |id: Option<ProjectId>, active_only: bool| {
+                    id.is_some_and(|id| {
+                        self.projects
+                            .iter()
+                            .any(|p| p.id == id && (p.active || !active_only))
+                    })
                 };
-                if !exists(self.timer_project) {
-                    self.timer_project = self.projects.first().map(|p| p.id);
+                if !exists(self.timer_project, true) {
+                    self.timer_project = self.projects.iter().find(|p| p.active).map(|p| p.id);
                 }
-                if !exists(self.project_filter) {
+                if !exists(self.project_filter, false) {
                     self.project_filter = None;
                 }
             }
@@ -238,11 +244,27 @@ impl App {
         }
     }
 
-    fn stop_timer(&mut self) {
+    /// Ends the session and logs it to Notion. With `ask_notes`, opens the
+    /// notes editor (Stop); without, it's a Pause that Resume picks up again.
+    fn stop_timer(&mut self, ask_notes: bool) {
         let Some(running) = &self.running else { return };
         match self.store.stop_timer(running.id, Utc::now()) {
             Ok(stopped) => {
-                self.dialog = Some(Dialog::Notes(NotesDialog::new(&stopped, Utc::now())));
+                self.notion.nudge();
+                if ask_notes {
+                    self.dialog = Some(Dialog::Notes(NotesDialog::new(&stopped, Utc::now())));
+                } else {
+                    self.info(format!(
+                        "Paused \"{}\" ({}){}",
+                        stopped.task,
+                        format_duration(stopped.duration_secs(Utc::now())),
+                        if self.notion.is_connected() {
+                            " · logging to Notion"
+                        } else {
+                            ""
+                        }
+                    ));
+                }
                 self.reload();
             }
             Err(e) => {
@@ -256,14 +278,25 @@ impl App {
     /// dialog), otherwise resume the last task, otherwise ask for a task.
     fn toggle_timer(&mut self, ctx: &egui::Context) {
         if self.running.is_some() {
-            self.stop_timer();
+            self.stop_timer(true);
             show_window(ctx);
             return;
         }
-        let Some(last) = self.last_finished.clone() else {
+        if self.last_finished.is_none() {
             self.focus_task = true;
             show_window(ctx);
             return;
+        }
+        if let Err(e) = self.resume_last() {
+            self.error(e);
+            show_window(ctx);
+        }
+    }
+
+    /// Starts a new session on the most recent task (after Pause or Stop).
+    fn resume_last(&mut self) -> Result<(), String> {
+        let Some(last) = self.last_finished.clone() else {
+            return Err("Nothing to resume yet.".into());
         };
         match self
             .store
@@ -272,11 +305,9 @@ impl App {
             Ok(_) => {
                 self.reload();
                 self.info(format!("Resumed \"{}\"", last.task));
+                Ok(())
             }
-            Err(e) => {
-                self.error(format!("{e:#}"));
-                show_window(ctx);
-            }
+            Err(e) => Err(format!("{e:#}")),
         }
     }
 
@@ -324,6 +355,7 @@ impl App {
             Action::SaveNotes { id, notes, copy } => match self.store.update_notes(id, &notes) {
                 Ok(()) => {
                     self.dialog = None;
+                    self.notion.nudge();
                     self.reload();
                     if copy {
                         match self.store.entry(id) {
@@ -347,6 +379,7 @@ impl App {
                 match result {
                     Ok(_) => {
                         self.dialog = None;
+                        self.notion.nudge();
                         self.reload();
                         self.info(if id.is_some() {
                             "Entry updated"
@@ -365,11 +398,32 @@ impl App {
                 self.dialog = None;
                 match self.store.delete_entry(id) {
                     Ok(()) => {
+                        self.notion.nudge();
                         self.reload();
                         self.info("Entry deleted");
                     }
                     Err(e) => self.error(format!("{e:#}")),
                 }
+            }
+            Action::SaveNotionToken(token) => match notion::token::save(&token) {
+                Ok(()) => {
+                    self.dialog = None;
+                    self.notion.set_token(Some(token));
+                    self.info("Connected to Notion. Loading your projects…");
+                }
+                Err(e) => {
+                    if let Some(Dialog::Notion(d)) = &mut self.dialog {
+                        d.set_error(format!("{e:#}"));
+                    }
+                }
+            },
+            Action::DisconnectNotion => {
+                self.dialog = None;
+                if let Err(e) = notion::token::clear() {
+                    self.error(format!("{e:#}"));
+                }
+                self.notion.set_token(None);
+                self.info("Disconnected from Notion. Sessions will wait until you reconnect.");
             }
         }
     }
@@ -380,22 +434,54 @@ impl App {
         ui.add_space(8.0);
         ui.heading("Projects");
         ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            let resp = ui.add(
-                egui::TextEdit::singleline(&mut self.new_project)
-                    .hint_text("New project")
-                    .desired_width(160.0),
-            );
-            let submitted = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-            if ui.button("Add").clicked() || submitted {
-                self.add_project();
-            }
-        });
+        let connected = self.notion.is_connected();
+        if connected {
+            // Projects come from Notion (Active + Recurring); manage them there.
+            ui.horizontal(|ui| {
+                ui.weak("From Notion");
+                let syncing = self.notion.status() == SyncStatus::Syncing;
+                let refresh = ui
+                    .add_enabled(!syncing, egui::Button::new("↻ Refresh").small())
+                    .on_hover_text("Reload Active and Recurring projects from Notion");
+                if refresh.clicked() {
+                    self.notion.refresh_projects();
+                }
+            });
+        } else {
+            ui.horizontal(|ui| {
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.new_project)
+                        .hint_text("New project")
+                        .desired_width(160.0),
+                );
+                let submitted = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                if ui.button("Add").clicked() || submitted {
+                    self.add_project();
+                }
+            });
+        }
+        ui.add_space(6.0);
+        if ui
+            .button(if connected {
+                "Notion settings"
+            } else {
+                "Connect Notion…"
+            })
+            .clicked()
+        {
+            self.dialog = Some(Dialog::Notion(NotionDialog::new(connected)));
+        }
         ui.add_space(6.0);
 
-        if self.projects.is_empty() {
-            ui.weak("No projects yet. Add one above to start tracking.");
-            return;
+        if !self.projects.iter().any(|p| p.active) {
+            ui.weak(if connected {
+                "No Active or Recurring projects in Notion yet. Set a project's Status in Notion, then Refresh."
+            } else {
+                "No projects yet. Add one above, or connect Notion."
+            });
+            if self.projects.is_empty() {
+                return;
+            }
         }
 
         let mut to_delete = None;
@@ -409,15 +495,28 @@ impl App {
                     .show(
                         ui,
                         |ui| {
-                            ui.selectable_value(filter, Some(p.id), &p.name)
-                                .on_hover_text(&p.name)
+                            let label = if p.active {
+                                RichText::new(&p.name)
+                            } else {
+                                RichText::new(&p.name).weak()
+                            };
+                            let hover = if p.active {
+                                p.name.clone()
+                            } else {
+                                format!("{} (not Active in Notion: history only)", p.name)
+                            };
+                            ui.selectable_value(filter, Some(p.id), label)
+                                .on_hover_text(hover)
                         },
                         |ui| {
-                            let del = ui
-                                .small_button("×")
-                                .on_hover_text("Delete project (only if it has no entries)");
-                            if del.clicked() {
-                                to_delete = Some(p.id);
+                            // Notion projects are managed in Notion.
+                            if p.notion_id.is_none() {
+                                let del = ui
+                                    .small_button("×")
+                                    .on_hover_text("Delete project (only if it has no entries)");
+                                if del.clicked() {
+                                    to_delete = Some(p.id);
+                                }
                             }
                         },
                     );
@@ -459,14 +558,36 @@ impl App {
             ui.weak(&running.project_name);
         });
         ui.add_space(12.0);
-        if ui.button(RichText::new("■ Stop").size(16.0)).clicked() {
-            self.stop_timer();
+        let pause = ui
+            .button(RichText::new("Pause").size(16.0))
+            .on_hover_text("Log this session and keep the task ready to resume");
+        if pause.clicked() {
+            self.stop_timer(false);
+        }
+        let stop = ui
+            .button(RichText::new("■ Stop").size(16.0))
+            .on_hover_text("Log this session and write notes");
+        if stop.clicked() {
+            self.stop_timer(true);
         }
     }
 
     fn idle_controls(&mut self, ui: &mut Ui) {
         const START_WIDTH: f32 = 90.0;
-        project_picker(ui, "timer_project", &self.projects, &mut self.timer_project);
+        if let Some(last) = &self.last_finished {
+            let resume = ui.button("▶ Resume").on_hover_text(format!(
+                "Continue \"{}\" · {}",
+                last.task, last.project_name
+            ));
+            if resume.clicked()
+                && let Err(e) = self.resume_last()
+            {
+                self.error(e);
+            }
+            ui.separator();
+        }
+        let active: Vec<Project> = self.projects.iter().filter(|p| p.active).cloned().collect();
+        project_picker(ui, "timer_project", &active, &mut self.timer_project);
         let task_width = (ui.available_width() - START_WIDTH).clamp(120.0, 360.0);
         let resp = ui.add(
             egui::TextEdit::singleline(&mut self.timer_task)
@@ -560,17 +681,42 @@ impl App {
                 self.toast = None;
             }
         }
-        ui.horizontal(|ui| match &self.toast {
-            Some(t) if t.is_error => {
-                ui.colored_label(ui.visuals().error_fg_color, &t.text);
-            }
-            Some(t) => {
-                ui.label(&t.text);
-            }
-            None => {
-                ui.weak("Ready");
-            }
-        });
+        let notion = self.notion.status();
+        egui::containers::Sides::new()
+            .shrink_left()
+            .truncate()
+            .show(
+                ui,
+                |ui| match &self.toast {
+                    Some(t) if t.is_error => {
+                        ui.colored_label(ui.visuals().error_fg_color, &t.text);
+                    }
+                    Some(t) => {
+                        ui.label(&t.text);
+                    }
+                    None => {
+                        ui.weak("Ready");
+                    }
+                },
+                |ui| match notion {
+                    SyncStatus::NotConnected => {
+                        ui.weak("Notion: not connected");
+                    }
+                    SyncStatus::Syncing => {
+                        ui.weak("Notion: syncing…");
+                    }
+                    SyncStatus::UpToDate => {
+                        ui.weak("Notion: up to date ✓");
+                    }
+                    SyncStatus::Pending(n) => {
+                        ui.weak(format!("Notion: {n} waiting"));
+                    }
+                    SyncStatus::Error(e) => {
+                        ui.colored_label(ui.visuals().warn_fg_color, "Notion: sync problem")
+                            .on_hover_text(e);
+                    }
+                },
+            );
     }
 }
 
@@ -578,6 +724,12 @@ impl eframe::App for App {
     /// Runs every frame, and also while the window is hidden in the menu bar.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_menubar(ctx);
+        if self.notion.tick(&mut self.store) {
+            self.reload();
+        }
+        if let Some(wait) = self.notion.next_wakeup() {
+            ctx.request_repaint_after(wait);
+        }
 
         // Tick the clock (window and menu bar) while a timer runs;
         // otherwise only wake to expire a toast.

@@ -1,4 +1,5 @@
-//! Modal dialogs: notes after stopping a timer, log/edit entry, confirm delete.
+//! Modal dialogs: notes after stopping a timer, log/edit entry, confirm delete,
+//! Notion connection.
 //!
 //! Dialogs only collect and validate input; they return an action and the
 //! `App` performs the database work, so all persistence stays in one place.
@@ -16,6 +17,7 @@ pub enum Dialog {
     Notes(NotesDialog),
     Entry(EntryForm),
     ConfirmDelete { id: EntryId, label: String },
+    Notion(NotionDialog),
 }
 
 pub enum Action {
@@ -31,6 +33,9 @@ pub enum Action {
         input: EntryInput,
     },
     Delete(EntryId),
+    /// A validated Notion integration secret.
+    SaveNotionToken(String),
+    DisconnectNotion,
 }
 
 impl Dialog {
@@ -52,6 +57,7 @@ impl Dialog {
                     Dialog::Notes(d) => d.ui(ui, cache),
                     Dialog::Entry(d) => d.ui(ui, projects, cache),
                     Dialog::ConfirmDelete { id, label } => confirm_delete_ui(ui, *id, label),
+                    Dialog::Notion(d) => d.ui(ui),
                 }
             })
             .inner
@@ -297,4 +303,81 @@ fn confirm_delete_ui(ui: &mut Ui, id: EntryId, label: &str) -> Action {
         }
     });
     action
+}
+
+// ---- Notion connection -------------------------------------------------
+
+pub struct NotionDialog {
+    connected: bool,
+    token: String,
+    focus_pending: bool,
+    error: Option<String>,
+}
+
+impl NotionDialog {
+    pub fn new(connected: bool) -> Self {
+        Self {
+            connected,
+            token: String::new(),
+            focus_pending: true,
+            error: None,
+        }
+    }
+
+    pub fn set_error(&mut self, error: String) {
+        self.error = Some(error);
+    }
+
+    fn ui(&mut self, ui: &mut Ui) -> Action {
+        ui.heading("Notion");
+        ui.add_space(4.0);
+        if self.connected {
+            ui.label(
+                "Connected. Each finished session is logged to the Time Log database, \
+                 linked to its project, and Projects shows the total in Hours Logged.",
+            );
+            ui.add_space(4.0);
+            ui.weak("To use a different secret, paste it below.");
+        } else {
+            ui.label("One-time setup:");
+            ui.label("1. Open notion.so/profile/integrations → New integration (Internal). Copy its secret.");
+            ui.label("2. In Notion, open Projects → ••• → Connections → add the integration. Do the same for Time Log.");
+            ui.label(
+                "3. Paste the secret here. It's stored in your Mac's Keychain, never in a file.",
+            );
+        }
+        ui.add_space(8.0);
+        let resp = ui.add(
+            egui::TextEdit::singleline(&mut self.token)
+                .password(true)
+                .hint_text("ntn_…")
+                .desired_width(f32::INFINITY),
+        );
+        if take_focus(ui, &mut self.focus_pending) {
+            resp.request_focus();
+        }
+        let submitted = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+        error_label(ui, &self.error);
+        ui.add_space(8.0);
+
+        let mut action = Action::None;
+        ui.horizontal(|ui| {
+            if ui.button("Save").clicked() || submitted {
+                action = match crate::notion::token::validate(&self.token) {
+                    Ok(token) => Action::SaveNotionToken(token),
+                    Err(e) => {
+                        self.error = Some(e.to_string());
+                        Action::None
+                    }
+                };
+            }
+            if self.connected && ui.button("Disconnect").clicked() {
+                action = Action::DisconnectNotion;
+            }
+            if ui.button("Cancel").clicked() {
+                action = Action::Cancel;
+            }
+        });
+        action
+    }
 }

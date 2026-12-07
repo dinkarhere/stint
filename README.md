@@ -1,10 +1,15 @@
 # Stint
 
-A small, fast Mac time tracker written in Rust: track hours per project and task, keep
-Markdown notes for each session, and copy them straight into Notion or any notes app.
+A small, fast Mac time tracker written in Rust: track hours per project and task, log every
+session to Notion automatically, and keep Markdown notes for each one.
 
-- **Projects**: add them in the sidebar, click one to filter the history.
-- **Timer**: pick a project, type a task, press **Start** (or Enter). **Stop** opens a notes editor.
+- **Projects**: come from your Notion **Projects** database (Active and Recurring ones), or add
+  your own in the sidebar when Notion isn't connected. Click one to filter the history.
+- **Timer**: pick a project, type a task, press **Start** (or Enter).
+  - **Pause** ends the session and logs it; **▶ Resume** starts a new one on the same task.
+  - **Stop** ends the session, logs it, and opens a notes editor.
+- **Notion log**: every finished session becomes a row in the **Time Log** database, linked to
+  its project, and each project's **Hours Logged** adds them up. See [Notion](#notion).
 - **Markdown notes**: Write/Preview tabs. Headings, lists, bold, code, links.
 - **Copy**: every entry (and every day) has a **Copy** button that puts clean Markdown on the
   clipboard, ready to paste into Notion, Obsidian, Apple Notes, Slack, and so on.
@@ -32,6 +37,37 @@ Example of what **Copy** produces:
 - Drafted **endpoints**
 - Next: review with team
 ```
+
+## Notion
+
+Stint writes to two databases in your workspace (their IDs are set in `src/notion/mod.rs`):
+
+| Database | What Stint does |
+| --- | --- |
+| **Projects** | Reads projects whose Status is **Active** or **Recurring** (refreshed every 10 minutes, or with **↻ Refresh**). |
+| **Time Log** | Adds one row per session: **Task**, **Project** (link), **Date** (start → end), **Hours**, **Notes**, **Source** = STINT. |
+
+**Projects → Hours Logged** sums the **Hours** of each project's Time Log rows.
+
+One-time setup:
+
+1. Go to <https://www.notion.so/profile/integrations>, create an **Internal** integration,
+   and copy its secret (it starts with `ntn_`).
+2. In Notion, open **Projects** → **•••** → **Connections**, and add the integration.
+   Do the same for **Time Log**.
+3. In Stint, click **Connect Notion…** and paste the secret.
+
+The secret is stored in your Mac's **Keychain**, never in a file or in this repo.
+
+How syncing behaves:
+
+- Sessions are saved locally first. If you're offline or Notion is down, they wait, and the
+  status bar shows **Notion: N waiting** until they're sent. Nothing is lost.
+- Editing a session (notes, times, project) updates its Notion row. Deleting it moves the row
+  to Notion's trash.
+- A running timer isn't logged until you Pause or Stop it.
+- Sessions recorded before you connected Notion are not uploaded.
+- If a row is deleted in Notion, the next edit to that session creates it again.
 
 ## Install
 
@@ -72,7 +108,7 @@ If a build fails, nothing is published and the next push to `main` retries.
 
 ## Where your data lives
 
-A single SQLite file:
+A single SQLite file (plus the Notion secret in the Keychain, under `com.stint.Stint`):
 
 ```
 ~/Library/Application Support/com.stint.Stint/stint.sqlite3
